@@ -279,6 +279,73 @@ describe("ChatGPT outer-native harness v3", () => {
     expect(files[0]?.buffer.length).toBeGreaterThan(0);
   });
 
+  test("does not re-attach historical images on a later Codex turn", () => {
+    const currentImageUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const request = parsed();
+    request.context.messages = [
+      {
+        role: "user",
+        content: Array.from({ length: 11 }, (_, index) => ({
+          type: "image" as const,
+          imageUrl: `data:image/png;base64,${Buffer.from(`historical-${index}`).toString("base64")}`,
+          detail: "high",
+        })),
+        timestamp: 1,
+      },
+      {
+        role: "assistant",
+        phase: "final_answer",
+        content: [{ type: "text", text: "Finished reviewing the earlier images." }],
+        timestamp: 2,
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Review only this new image." },
+          { type: "image", imageUrl: currentImageUrl, detail: "high" },
+        ],
+        timestamp: 3,
+      },
+    ];
+
+    const compiled = compileChatGptWebPrompt(request, toolCapabilities, "turn_123456789012345678901234");
+    expect(compiled.images).toEqual([{
+      ref: "codex-input-image-1",
+      imageUrl: currentImageUrl,
+      detail: "high",
+    }]);
+    expect(compiled.text.match(/"type":"image_attachment_omitted"/g)).toHaveLength(11);
+    expect(compiled.text).toContain("Do not claim to have inspected it");
+    expect(compiled.text).not.toContain("historical-0");
+  });
+
+  test("uploads a repeated active-turn image only once", () => {
+    const imageUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const request = parsed();
+    request.context.messages[0]!.content = Array.from({ length: 11 }, () => ({
+      type: "image" as const,
+      imageUrl,
+      detail: "high",
+    }));
+
+    const compiled = compileChatGptWebPrompt(request, toolCapabilities, "turn_123456789012345678901234");
+    expect(compiled.images).toHaveLength(1);
+    expect(compiled.text.match(/"attachment_ref":"codex-input-image-1"/g)).toHaveLength(11);
+  });
+
+  test("rejects more than ten unique images in the active Codex turn", () => {
+    const request = parsed();
+    request.context.messages[0]!.content = Array.from({ length: 11 }, (_, index) => ({
+      type: "image" as const,
+      imageUrl: `data:image/png;base64,${Buffer.from(`active-${index}`).toString("base64")}`,
+      detail: "high",
+    }));
+
+    expect(() =>
+      compileChatGptWebPrompt(request, toolCapabilities, "turn_123456789012345678901234")
+    ).toThrow("active Codex turn contains 11 unique input images");
+  });
+
   test("keeps a large context inline and uploads only its referenced images", () => {
     const imageUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     const request = parsed();

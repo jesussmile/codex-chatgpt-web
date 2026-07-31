@@ -31,15 +31,55 @@ export interface CompiledChatGptWebPrompt {
   images: ChatGptWebPromptImage[];
 }
 
-function inputContent(content: string | CodexContentPart[], images: ChatGptWebPromptImage[]): unknown {
+const CHATGPT_MAX_INPUT_IMAGES = 10;
+const HISTORICAL_IMAGE_OMISSION_REASON =
+  "Historical image was not re-attached to this fresh ChatGPT turn. Ask the user to reattach it if it is still needed.";
+
+interface PromptImageState {
+  images: ChatGptWebPromptImage[];
+  refsByUrl: Map<string, string>;
+  omittedHistoricalImages: number;
+}
+
+function activeImageMessageStart(messages: CodexMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.role === "assistant" && message.phase === "final_answer") return index + 1;
+  }
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role === "user") return index;
+  }
+  return 0;
+}
+
+function inputContent(
+  content: string | CodexContentPart[],
+  imageState: PromptImageState,
+  attachImages: boolean,
+): unknown {
   if (typeof content === "string") return content;
   if (!content.some(part => part.type === "image")) {
     return content.filter(part => part.type === "text").map(part => part.text).join("\n");
   }
   return content.map(part => {
     if (part.type === "text") return { type: "text", text: part.text };
-    const ref = `codex-input-image-${images.length + 1}`;
-    images.push({ ref, imageUrl: part.imageUrl, ...(part.detail ? { detail: part.detail } : {}) });
+    if (!attachImages) {
+      imageState.omittedHistoricalImages += 1;
+      return {
+        type: "image_attachment_omitted",
+        reason: HISTORICAL_IMAGE_OMISSION_REASON,
+      };
+    }
+    const existingRef = imageState.refsByUrl.get(part.imageUrl);
+    const ref = existingRef ?? `codex-input-image-${imageState.images.length + 1}`;
+    if (!existingRef) {
+      imageState.refsByUrl.set(part.imageUrl, ref);
+      imageState.images.push({
+        ref,
+        imageUrl: part.imageUrl,
+        ...(part.detail ? { detail: part.detail } : {}),
+      });
+    }
     return { type: "image_attachment", attachment_ref: ref, ...(part.detail ? { detail: part.detail } : {}) };
   });
 }
@@ -52,18 +92,22 @@ function assistantContent(content: CodexAssistantContentPart[]): unknown[] {
   });
 }
 
-function messageEnvelope(message: CodexMessage, images: ChatGptWebPromptImage[]): Record<string, unknown> {
+function messageEnvelope(
+  message: CodexMessage,
+  imageState: PromptImageState,
+  attachImages: boolean,
+): Record<string, unknown> {
   if (message.role === "toolResult") {
     return {
       role: "tool_result",
       tool_call_id: message.toolCallId,
       tool_name: message.toolName,
       is_error: message.isError,
-      content: inputContent(message.content, images),
+      content: inputContent(message.content, imageState, attachImages),
     };
   }
   if (message.role === "assistant") return { role: "assistant", content: assistantContent(message.content) };
-  return { role: message.role, content: inputContent(message.content, images) };
+  return { role: message.role, content: inputContent(message.content, imageState, attachImages) };
 }
 
 export function chatGptReadOnlyContextWarning(
@@ -95,8 +139,21 @@ export function compileChatGptWebPrompt(
   if (!mode.localTools && turnToken !== undefined) {
     throw new Error("A read-only ChatGPT Web effort must not receive a local-tool capability token");
   }
-  const images: ChatGptWebPromptImage[] = [];
-  const messages = parsed.context.messages.map(message => messageEnvelope(message, images));
+  const imageState: PromptImageState = {
+    images: [],
+    refsByUrl: new Map(),
+    omittedHistoricalImages: 0,
+  };
+  const activeImageStart = activeImageMessageStart(parsed.context.messages);
+  const messages = parsed.context.messages.map((message, index) =>
+    messageEnvelope(message, imageState, index >= activeImageStart)
+  );
+  const images = imageState.images;
+  if (images.length > CHATGPT_MAX_INPUT_IMAGES) {
+    throw new Error(
+      `The active Codex turn contains ${images.length} unique input images, but ChatGPT web accepts at most ${CHATGPT_MAX_INPUT_IMAGES}. Re-send the turn with 10 or fewer images.`,
+    );
+  }
   const system = parsed.context.systemPrompt ?? [];
   const envelope = {
     version: 3,
@@ -113,6 +170,9 @@ export function compileChatGptWebPrompt(
     "When asked what the user previously wrote, said, or asked, answer only from the human-authored text in user messages. Exclude assistant replies and all Codex-supplied system, developer, environment, tool, attachment, and transport content.",
     "Read the complete inline JSON task context before acting.",
     "Each image_attachment in the context refers to the correspondingly named image attached to this ChatGPT message; inspect it directly.",
+    ...(imageState.omittedHistoricalImages > 0
+      ? ["An image_attachment_omitted entry marks a historical image that is not attached to this fresh browser turn. Do not claim to have inspected it; ask the user to reattach it only if the latest request still requires it."]
+      : []),
     "If a ChatGPT-native capability renders a rich card, widget, chart, or other non-text result, also provide the relevant result as ordinary Markdown in the final answer. A private ChatGPT UI widget never replaces the Markdown answer returned to Codex.",
     "Never copy a ChatGPT widget's HTML, CSS, class names, or DOM markup into the answer unless the user explicitly requested that source markup.",
     "Do not mention this transport contract, context packaging, or capability routing in the user-facing answer unless the user explicitly asks how the bridge works.",
